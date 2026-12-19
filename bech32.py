@@ -18,15 +18,19 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-"""Reference implementation for Bech32 and segwit addresses."""
+"""Reference implementation for Bech32/Bech32m and segwit addresses."""
 
-# https://raw.githubusercontent.com/sipa/bech32/master/ref/python/segwit_addr.py
+# https://github.com/sipa/bech32/blob/master/ref/python/segwit_addr.py
+# BIP173 (bech32) and BIP350 (bech32m for witness versions 1 and above).
 
 CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
+BECH32_CONST = 0x1
+BECH32M_CONST = 0x2bc830a3
+
 
 def bech32_polymod(values):
-    """Internal function that computes the Bech32 checksum."""
+    """Internal function that computes the Bech32(m) checksum."""
     generator = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
     chk = 1
     for value in values:
@@ -43,39 +47,50 @@ def bech32_hrp_expand(hrp):
 
 
 def bech32_verify_checksum(hrp, data):
-    """Verify a checksum given HRP and converted data characters."""
-    return bech32_polymod(bech32_hrp_expand(hrp) + data) == 1
+    """Return the checksum constant found: 1 for bech32, BECH32M_CONST for
+    bech32m, or some other value when the checksum is invalid.
+    """
+    return bech32_polymod(bech32_hrp_expand(hrp) + data)
 
 
-def bech32_create_checksum(hrp, data):
-    """Compute the checksum values given HRP and data."""
+def bech32_create_checksum(hrp, data, const=BECH32_CONST):
+    """Compute the checksum values given HRP and converted data."""
     values = bech32_hrp_expand(hrp) + data
-    polymod = bech32_polymod(values + [0, 0, 0, 0, 0, 0]) ^ 1
+    polymod = bech32_polymod(values + [0, 0, 0, 0, 0, 0]) ^ const
     return [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
 
 
-def bech32_encode(hrp, data):
-    """Compute a Bech32 string given HRP and data values."""
-    combined = data + bech32_create_checksum(hrp, data)
+def bech32_encode(hrp, data, const=BECH32_CONST):
+    """Compute a Bech32/Bech32m string given HRP and data values."""
+    combined = data + bech32_create_checksum(hrp, data, const)
     return hrp + '1' + ''.join([CHARSET[d] for d in combined])
 
 
 def bech32_decode(bech):
-    """Validate a Bech32 string, and determine HRP and data."""
+    """Validate a Bech32/Bech32m string, and determine HRP and data."""
+    hrp, data, _ = bech32_decode_with_checksum(bech)
+    return hrp, data
+
+
+def bech32_decode_with_checksum(bech):
+    """Like bech32_decode, but also return the checksum constant so callers
+    can tell bech32 from bech32m.
+    """
     if ((any(ord(x) < 33 or ord(x) > 126 for x in bech)) or
             (bech.lower() != bech and bech.upper() != bech)):
-        return (None, None)
+        return (None, None, None)
     bech = bech.lower()
     pos = bech.rfind('1')
     if pos < 1 or pos + 7 > len(bech) or len(bech) > 90:
-        return (None, None)
+        return (None, None, None)
     if not all(x in CHARSET for x in bech[pos+1:]):
-        return (None, None)
+        return (None, None, None)
     hrp = bech[:pos]
     data = [CHARSET.find(x) for x in bech[pos+1:]]
-    if not bech32_verify_checksum(hrp, data):
-        return (None, None)
-    return (hrp, data[:-6])
+    checksum = bech32_verify_checksum(hrp, data)
+    if checksum not in (BECH32_CONST, BECH32M_CONST):
+        return (None, None, None)
+    return (hrp, data[:-6], checksum)
 
 
 def convertbits(data, frombits, tobits, pad=True):
@@ -102,23 +117,39 @@ def convertbits(data, frombits, tobits, pad=True):
 
 
 def decode(hrp, addr):
-    """Decode a segwit address."""
-    hrpgot, data = bech32_decode(addr)
-    if hrpgot != hrp:
+    """Decode a segwit address, accepting both bech32 and bech32m."""
+    hrpgot, data, checksum = bech32_decode_with_checksum(addr)
+    if hrpgot != hrp or not data:
         return (None, None)
     decoded = convertbits(data[1:], 5, 8, False)
+    # Witness programs are between 2 and 40 bytes in length.
     if decoded is None or len(decoded) < 2 or len(decoded) > 40:
         return (None, None)
+    # Witness versions are in range 0..16.
     if data[0] > 16:
         return (None, None)
+    # Witness v0 programs must be exactly 20 or 32 bytes.
     if data[0] == 0 and len(decoded) != 20 and len(decoded) != 32:
+        return (None, None)
+    # Version 0 uses bech32; versions 1-16 use bech32m (BIP350).
+    expected = BECH32_CONST if data[0] == 0 else BECH32M_CONST
+    if checksum != expected:
         return (None, None)
     return (data[0], decoded)
 
 
 def encode(hrp, witver, witprog):
-    """Encode a segwit address."""
-    ret = bech32_encode(hrp, [witver] + convertbits(witprog, 8, 5))
-    if decode(hrp, ret) == (None, None):
+    """Encode a segwit address (bech32 for v0, bech32m for v1+).
+
+    Validation is done up front instead of round-tripping through decode(),
+    which matters when encoding millions of outputs.
+    """
+    if witver < 0 or witver > 16 or not 2 <= len(witprog) <= 40:
         return None
-    return ret
+    if witver == 0 and len(witprog) not in (20, 32):
+        return None
+    data = convertbits(witprog, 8, 5)
+    if data is None:
+        return None
+    const = BECH32_CONST if witver == 0 else BECH32M_CONST
+    return bech32_encode(hrp, [witver] + data, const)

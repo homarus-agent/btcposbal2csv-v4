@@ -10,20 +10,25 @@ def tocondensed(add_or_pk):
 
 def process(csvfile):
     with open(csvfile, 'r') as f:
-        for i, row in enumerate(f):
-            if i == 0:
-                print(row[:-1] + ',ripemd')
-                continue
-            elif row.strip() == '':
-                break
+        header = f.readline().rstrip('\n')
+        columns = header.split(',')
+        # Old files had the address in column 0; new files have it in column 2.
+        address_column = columns.index('address') if 'address' in columns else 0
+        print(header + ',ripemd')
 
-            if row[:3].lower() == 'bc1':
-                _, script_int = bech32.decode('bc', row.split(',')[0].lower())
+        for row in f:
+            if row.strip() == '':
+                break
+            line = row.rstrip('\n')
+            address = line.split(',')[address_column]
+
+            if address[:3].lower() == 'bc1':
+                _, script_int = bech32.decode('bc', address.lower())
                 ripemd_encoded = binascii.hexlify(bytearray(script_int))
             else:
-                ripemd_bin = tocondensed(row.split(',')[0])
+                ripemd_bin = tocondensed(address)
                 ripemd_encoded = binascii.hexlify(ripemd_bin)
-            print(row[: -1] + ',' + ripemd_encoded.decode())
+            print(line + ',' + ripemd_encoded.decode())
 
 
 def input_args():

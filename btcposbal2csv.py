@@ -1,13 +1,20 @@
 import os
+import sys
 import tempfile
 import argparse
 import sqlite3
-from utils import parse_ldb
+from utils import parse_ldb, load_block_dates
+
+
+def str2bool(value):
+    if isinstance(value, bool):
+        return value
+    return value.strip().lower() in ('1', 'true', 'yes', 'y', 't')
 
 
 def input_args():
-    parser = argparse.ArgumentParser(description='Process UTXO set from chainstate and return unspent output per'
-                                                 ' address for P2PKH and P2SH addresses')
+    parser = argparse.ArgumentParser(description='Process UTXO set from chainstate and write one row per unspent'
+                                                 ' output to csv')
     parser.add_argument(
         'chainstate',
         metavar='PATH_TO_CHAINSTATE_DIR',
@@ -37,39 +44,74 @@ def input_args():
     parser.add_argument(
         '--lowmem',
         action='store_true',
-        help='use sqlite for aggregation of addresses instead of doing it in memory'
+        help='use a temporary sqlite database instead of holding all rows in memory'
     )
     parser.add_argument(
         '--P2PKH',
         metavar='bool',
-        type=bool,
+        type=str2bool,
         default=True,
-        help='include P2PKH transactions, default 1'
+        help='include P2PKH outputs, default 1'
     )
     parser.add_argument(
         '--P2SH',
         metavar='bool',
-        type=bool,
+        type=str2bool,
         default=True,
-        help='include P2PSH transactions, default 1'
+        help='include P2SH outputs, default 1'
     )
     parser.add_argument(
         '--P2PK',
         metavar='bool',
-        type=bool,
+        type=str2bool,
         default=False,
-        help='include P2PK transactions, default 0 '
-             'warning - cannot decode address for this type of transactions, the total output'
-             'for these addresses will be included under P2PK entry in output csv file'
+        help='include P2PK outputs, default 0 '
+             'the address is derived from the public key hashed as if it were P2PKH'
+    )
+    parser.add_argument(
+        '--P2WPKH',
+        metavar='bool',
+        type=str2bool,
+        default=True,
+        help='include native segwit v0 P2WPKH outputs (bech32), default 1'
+    )
+    parser.add_argument(
+        '--P2WSH',
+        metavar='bool',
+        type=str2bool,
+        default=True,
+        help='include native segwit v0 P2WSH outputs (bech32), default 1'
+    )
+    parser.add_argument(
+        '--P2TR',
+        metavar='bool',
+        type=str2bool,
+        default=True,
+        help='include taproot / segwit v1 outputs (bech32m), default 1'
+    )
+    parser.add_argument(
+        '--other_witness',
+        metavar='bool',
+        type=str2bool,
+        default=False,
+        help='include witness versions 2-16 (bech32m), default 0'
     )
     parser.add_argument(
         '--sort',
         metavar='ASC/DESC',
         type=str,
         default=None,
-        help='sort addresses by output ammount '
+        help='sort outputs by amount '
              'ASCending / DESCending '
              'if not given not sorting will be done'
+    )
+    parser.add_argument(
+        '--blocks_index',
+        metavar='PATH_TO_BLOCKS_INDEX_DIR',
+        type=str,
+        default=None,
+        help='path to bitcoin core blocks/index LevelDB, used to convert block '
+             'heights to dates (default: <datadir>/blocks/index next to chainstate)'
     )
     a = parser.parse_args()
 
@@ -77,7 +119,7 @@ def input_args():
         raise AssertionError('--sort can be only "ASC" or "DESC"')
 
     if a.keep_sqlite and not a.lowmem:
-        raise AssertionError('--keep_sqlite cannot be used with --lowmem')
+        raise AssertionError('--keep_sqlite requires --lowmem')
     return a
 
 
@@ -89,36 +131,45 @@ def get_types(in_args):
         keep_types.add(1)
     if in_args.P2PK:
         keep_types |= {2, 3, 4, 5}
+    if in_args.P2WPKH:
+        keep_types.add('p2wpkh')
+    if in_args.P2WSH:
+        keep_types.add('p2wsh')
+    if in_args.P2TR:
+        keep_types.add('p2tr')
+    if in_args.other_witness:
+        keep_types.add('other_witness')
     return keep_types
 
 
-def in_mem(in_args):
-
-    add_dict = dict()
-    for add, val, height in parse_ldb(
+def iter_utxos(in_args, block_dates):
+    """Yield one row per unspent output:
+    (height, date, address, txid, value_satoshi, script_type).
+    """
+    for row in parse_ldb(
             fin_name=in_args.chainstate,
             version=in_args.bitcoin_version,
-            types=get_types(in_args)):
-        if add in add_dict:
-            add_dict[add][0] += val
-            add_dict[add][1] = height
-        else:
-            add_dict[add] = [val, height]
-
-    for key in add_dict.iterkeys():
-        ll = add_dict[key]
-        yield key, ll[0], ll[1]
+            types=get_types(in_args),
+            block_dates=block_dates):
+        if row[4] == 0:
+            continue
+        yield row
 
 
-def low_mem(in_args):
-    keep_types = []
-    if in_args.P2PKH:
-        keep_types.append(0)
-    if in_args.P2SH:
-        keep_types.append(1)
-    if in_args.P2PK:
-        keep_types += [2, 3, 4, 5]
+def in_mem(in_args, block_dates):
+    """Buffer all rows in memory. Only needed when sorting without --lowmem."""
+    rows = list(iter_utxos(in_args, block_dates))
 
+    if in_args.sort == 'ASC':
+        rows.sort(key=lambda r: r[4])
+    elif in_args.sort == 'DESC':
+        rows.sort(key=lambda r: r[4], reverse=True)
+
+    for row in rows:
+        yield row
+
+
+def low_mem(in_args, block_dates):
     if in_args.keep_sqlite:
         dbfile = in_args.keep_sqlite
     else:
@@ -128,38 +179,28 @@ def low_mem(in_args):
     with sqlite3.connect(dbfile) as conn:
         curr = conn.cursor()
 
-        curr.execute(
-            """
-            DROP TABLE IF EXISTS balance
-            """
-        )
+        curr.execute('DROP TABLE IF EXISTS balance')
 
         curr.execute(
             """
             CREATE TABLE balance (
-                    address TEXT PRIMARY KEY,
+                    height BIGINT NOT NULL,
+                    date TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    txid TEXT NOT NULL,
                     amount BIGINT NOT NULL,
-                    height BIGINT NOT NULL
+                    script_type TEXT NOT NULL
             )
             """
         )
 
         curr.execute('BEGIN TRANSACTION')
 
-        expinsert = """
-            INSERT OR IGNORE INTO balance (address, amount, height) VALUES (?, ?, ?)"""
-        expupdate = """
-            UPDATE balance SET
-            amount = amount + ?,
-            height = ?
-            WHERE address = ?
-            """
-        for add, val, height in parse_ldb(
-                fin_name=in_args.chainstate,
-                version=in_args.bitcoin_version,
-                types=get_types(in_args)):
-            curr.execute(expinsert, (add, 0, 0))
-            curr.execute(expupdate, (val, height, add))
+        curr.executemany(
+            'INSERT INTO balance (height, date, address, txid, amount, script_type) '
+            'VALUES (?, ?, ?, ?, ?, ?)',
+            iter_utxos(in_args, block_dates)
+        )
 
         if in_args.sort is None:
             exp = 'SELECT * FROM balance'
@@ -170,10 +211,8 @@ def low_mem(in_args):
         else:
             raise Exception
 
-        curr.execute(exp)
-
-        for j in curr:
-            yield j[0], j[1], j[2]
+        for row in curr.execute(exp):
+            yield row
 
         conn.commit()
         curr.close()
@@ -186,30 +225,35 @@ if __name__ == '__main__':
 
     args = input_args()
 
+    print('reading block index for block dates')
+    block_dates = load_block_dates(args.blocks_index, args.chainstate)
+    print('found dates for %d blocks' % len(block_dates))
+
     print('reading chainstate database')
     if args.lowmem:
-        print('lowmem')
-        add_iter = low_mem(args)
+        add_iter = low_mem(args, block_dates)
+    elif args.sort:
+        # Sorting needs all rows before the first one can be written.
+        print('buffering all rows in memory for --sort')
+        add_iter = in_mem(args, block_dates)
     else:
-        print('inmem')
-        add_iter = in_mem(args)
+        # Default: stream straight to disk, no big in-memory buffer.
+        add_iter = iter_utxos(args, block_dates)
 
     if args.out:
-        w = ['address,value_satoshi,last_height']
         with open(args.out, 'w') as f:
-            c = 0
-            for address, sat_val, block_height in add_iter:
-                if sat_val == 0:
-                    continue
-                w.append(
-                    address + ',' + str(sat_val) + ',' + str(block_height)
-                )
-                c += 1
-                if c == 1000:
-                    f.write('\n'.join(w) + '\n')
-                    w = []
-                    c = 0
-            if c > 0:
-                f.write('\n'.join(w) + '\n')
-            f.write('\n')
-        print('writen to %s' % args.out)
+            f.write('height,date,address,txid,value_satoshi,type\n')
+            written = 0
+            buffer = []
+            for row in add_iter:
+                buffer.append(','.join(str(field) for field in row))
+                written += 1
+                if len(buffer) == 1000:
+                    f.write('\n'.join(buffer) + '\n')
+                    buffer = []
+                if written % 1000000 == 0:
+                    sys.stdout.write('\r written rows: %d' % written)
+                    sys.stdout.flush()
+            if buffer:
+                f.write('\n'.join(buffer) + '\n')
+        print('\nwritten %d rows to %s' % (written, args.out))
