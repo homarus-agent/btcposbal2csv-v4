@@ -1,18 +1,60 @@
 from hashlib import sha256, new
-from re import match
 from datetime import datetime, timezone
 import os
 import plyvel
-from binascii import hexlify, unhexlify
+from binascii import hexlify, unhexlify, Error as BinasciiError
 from base58 import b58encode
 import bech32
 import sys
+from contextlib import closing
 
 # THIS functions are from bitcoin_tools and was only mildly changed.
 # Please refer to readme.md for the proper link to that library.
 
 # Fee per byte range
 NSPECIALSCRIPTS = 6
+
+# Progress is written to stderr so stdout stays usable for piping CSV output.
+PROGRESS_INTERVAL = 100_000
+
+
+def progress(message):
+    sys.stderr.write('\r%s' % message)
+    sys.stderr.flush()
+
+# Network parameters: base58 version bytes for P2PKH/P2SH and the bech32 HRP.
+NETWORKS = {
+    'main': {'p2pkh': 0, 'p2sh': 5, 'hrp': 'bc'},
+    'test': {'p2pkh': 111, 'p2sh': 196, 'hrp': 'tb'},
+    'regtest': {'p2pkh': 111, 'p2sh': 196, 'hrp': 'bcrt'},
+}
+
+
+def _hex_to_bytes(value):
+    """Accept a hex str or bytes holding ASCII hex; return raw bytes."""
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value)
+    try:
+        return unhexlify(value)
+    except (BinasciiError, TypeError) as exc:
+        raise ValueError('invalid hex input') from exc
+
+
+def _coerce_hex_or_raw(value, raw_lengths):
+    """Accept raw bytes of a known length, or a hex str/ASCII-hex bytes."""
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        if len(raw) in raw_lengths:
+            return raw
+    return _hex_to_bytes(value)
+
+
+def _script_size(out_type):
+    if out_type in (0, 1):
+        return 20
+    if out_type in (2, 3, 4, 5):
+        return 33
+    return out_type - NSPECIALSCRIPTS
 
 
 def txout_decompress(x):
@@ -130,61 +172,15 @@ def decode_utxo(coin, outpoint, version=0.15):
     :rtype: dict
     """
 
-    if 0.08 <= version < 0.15:
-        return decode_utxo_v08_v014(coin)
-    elif version < 0.08:
-        raise Exception("The utxo decoder only works for version 0.08 onwards.")
-    else:
-        # First we will parse all the data encoded in the outpoint, that is, the transaction id and index of the utxo.
-        # Check that the input data corresponds to a transaction.
-        assert outpoint[:2] == b'43'
-        # Check the provided outpoint has at least the minimum length (1 byte of key code, 32 bytes tx id, 1 byte index)
-        assert len(outpoint) >= 68
-        # Get the transaction id (LE) by parsing the next 32 bytes of the outpoint.
-        tx_id = outpoint[2:66]
-        # Finally get the transaction index by decoding the remaining bytes as a b128 VARINT
-        tx_index = b128_decode(outpoint[66:])
-
-        # Once all the outpoint data has been parsed, we can proceed with the data encoded in the coin, that is, block
-        # height, whether the transaction is coinbase or not, value, script type and script.
-        # We start by decoding the first b128 VARINT of the provided data, that may contain 2*Height + coinbase
-        code, offset = parse_b128(coin)
-        code = b128_decode(code)
-        height = code >> 1
-        coinbase = code & 0x01
-
-        # The next value in the sequence corresponds to the utxo value, the amount of Satoshi hold by the utxo. Data is
-        # encoded as a B128 VARINT, and compressed using the equivalent to txout_compressor.
-        data, offset = parse_b128(coin, offset)
-        amount = txout_decompress(b128_decode(data))
-
-        # Finally, we can obtain the data type by parsing the last B128 VARINT
-        out_type, offset = parse_b128(coin, offset)
-        out_type = b128_decode(out_type)
-
-        if out_type in [0, 1]:
-            data_size = 40  # 20 bytes
-        elif out_type in [2, 3, 4, 5]:
-            data_size = 66  # 33 bytes (1 byte for the type + 32 bytes of data)
-            offset -= 2
-        # Finally, if another value is found, it represents the length of the following data, which is uncompressed.
-        else:
-            data_size = (out_type - NSPECIALSCRIPTS) * 2  # If the data is not compacted, the out_type corresponds
-            # to the data size adding the number os special scripts (nSpecialScripts).
-
-        # And the remaining data corresponds to the script.
-        script = coin[offset:]
-
-        # Assert that the script hash the expected length
-        assert len(script) == data_size
-
-        # And to conclude, the output can be encoded. We will store it in a list for backward compatibility with the
-        # previous decoder
-        out = [{'amount': amount, 'out_type': out_type, 'data': script}]
-
-    # Even though there is just one output, we will identify it as outputs for backward compatibility with the previous
-    # decoder.
-    return {'tx_id': tx_id, 'index': tx_index, 'coinbase': coinbase, 'outs': out, 'height': height}
+    decoded = decode_utxo_bytes(_hex_to_bytes(coin), _hex_to_bytes(outpoint), version)
+    # Keep the historical return shape: data fields are ASCII-hex bytes.
+    return {
+        'tx_id': hexlify(decoded['tx_id']),
+        'index': decoded['index'],
+        'coinbase': decoded['coinbase'],
+        'outs': [dict(out, data=hexlify(out['data'])) for out in decoded['outs']],
+        'height': decoded['height'],
+    }
 
 
 def decode_utxo_v08_v014(utxo):
@@ -220,22 +216,61 @@ def decode_utxo_v08_v014(utxo):
     :rtype: dict
     """
 
-    # Version is extracted from the first varint of the serialized utxo
-    version, offset = parse_b128(utxo)
-    version = b128_decode(version)
+    decoded = decode_utxo_v08_v014_bytes(_hex_to_bytes(utxo))
+    return {
+        'version': decoded['version'],
+        'coinbase': decoded['coinbase'],
+        'outs': [dict(out, data=hexlify(out['data'])) for out in decoded['outs']],
+        'height': decoded['height'],
+    }
 
-    # The next MSB base 128 varint is parsed to extract both is the utxo is coin base (first bit) and which of the
-    # outputs are not spent.
-    code, offset = parse_b128(utxo, offset)
-    code = b128_decode(code)
+
+def decode_utxo_bytes(coin, outpoint, version=0.15):
+    """Bytes-first counterpart of decode_utxo(), without hex-string round trips.
+
+    'tx_id' and each output's 'data' are raw bytes in the returned dict.
+    """
+    if 0.08 <= version < 0.15:
+        return decode_utxo_v08_v014_bytes(coin)
+    if version < 0.08:
+        raise ValueError('The UTXO decoder only works for version 0.08 onwards.')
+    if not outpoint or outpoint[0:1] != b'C':
+        raise ValueError('not a UTXO outpoint (expected prefix 0x43)')
+    if len(outpoint) < 34:
+        raise ValueError('short UTXO outpoint')
+
+    tx_id = outpoint[1:33]
+    tx_index, _ = b128_decode_bytes(outpoint, 33)
+
+    code, offset = b128_decode_bytes(coin, 0)
+    height, coinbase = code >> 1, code & 0x01
+    compressed_amount, offset = b128_decode_bytes(coin, offset)
+    amount = txout_decompress(compressed_amount)
+    out_type, offset = b128_decode_bytes(coin, offset)
+
+    data_size = _script_size(out_type)
+    if out_type in (2, 3, 4, 5):
+        offset -= 1  # the pubkey prefix byte is part of the script data
+    script = coin[offset:offset + data_size]
+    if len(script) != data_size:
+        raise ValueError('truncated UTXO script (out_type %d)' % out_type)
+
+    return {
+        'tx_id': tx_id,
+        'index': tx_index,
+        'coinbase': coinbase,
+        'outs': [{'amount': amount, 'out_type': out_type, 'data': script}],
+        'height': height,
+    }
+
+
+def decode_utxo_v08_v014_bytes(utxo):
+    """Bytes-first counterpart of decode_utxo_v08_v014()."""
+    version, offset = b128_decode_bytes(utxo, 0)
+    code, offset = b128_decode_bytes(utxo, offset)
     coinbase = code & 0x01
 
-    # Check if the first two outputs are spent
     vout = [(code | 0x01) & 0x02, (code | 0x01) & 0x04]
-
-    # The higher bits of the current byte (from the fourth onwards) encode n, the number of non-zero bytes of
-    # the following bitvector. If both vout[0] and vout[1] are spent (v[0] = v[1] = 0) then the higher bits encodes n-1,
-    # since there should be at least one non-spent output.
     if not vout[0] and not vout[1]:
         n = (code >> 3) + 1
         vout = []
@@ -243,156 +278,109 @@ def decode_utxo_v08_v014(utxo):
         n = code >> 3
         vout = [i for i in range(len(vout)) if vout[i] != 0]
 
-    # If n is set, the encoded value contains a bitvector. The following bytes are parsed until n non-zero bytes have
-    # been extracted. (If a 00 is found, the parsing continues but n is not decreased)
     if n > 0:
-        bitvector = ""
+        bitvector = bytearray()
         while n:
-            data = utxo[offset:offset+2]
-            if data != "00":
+            if offset >= len(utxo):
+                raise ValueError('truncated unspentness bitvector')
+            byte = utxo[offset]
+            if byte != 0:
                 n -= 1
-            bitvector += data
-            offset += 2
+            bitvector.append(byte)
+            offset += 1
+        # LSB-first bit order identifies output indexes i + 2.
+        bin_data = format(int.from_bytes(bitvector, 'little'), '0%db' % (n * 8))[::-1]
+        vout += [i + 2 for i, bit in enumerate(bin_data) if bit == '1']
 
-        # Once the value is parsed, the endianness of the value is switched from LE to BE and the binary representation
-        # of the value is checked to identify the non-spent output indexes.
-        bin_data = format(int(change_endianness(bitvector), 16), '0'+str(n*8)+'b')[::-1]
-
-        # Every position (i) with a 1 encodes the index of a non-spent output as i+2, since the two first outs (v[0] and
-        # v[1] has been already counted)
-        # (e.g: 0440 (LE) = 4004 (BE) = 0100 0000 0000 0100. It encodes outs 4 (i+2 = 2+2) and 16 (i+2 = 14+2).
-        extended_vout = [i+2 for i in range(len(bin_data))
-                         if bin_data.find('1', i) == i]  # Finds the index of '1's and adds 2.
-
-        # Finally, the first two vouts are included to the list (if they are non-spent).
-        vout += extended_vout
-
-    # Once the number of outs and their index is known, they could be parsed.
     outs = []
     for i in vout:
-        # The satoshi amount is parsed, decoded and decompressed.
-        data, offset = parse_b128(utxo, offset)
-        amount = txout_decompress(b128_decode(data))
-        # The output type is also parsed.
-        out_type, offset = parse_b128(utxo, offset)
-        out_type = b128_decode(out_type)
-        # Depending on the type, the length of the following data will differ.  Types 0 and 1 refers to P2PKH and P2SH
-        # encoded outputs. They are always followed 20 bytes of data, corresponding to the hash160 of the address (in
-        # P2PKH outputs) or to the scriptHash (in P2PKH). Notice that the leading and tailing opcodes are not included.
-        # If 2-5 is found, the following bytes encode a public key. The first byte in this case should be also included,
-        # since it determines the format of the key.
-        if out_type in [0, 1]:
-            data_size = 40  # 20 bytes
-        elif out_type in [2, 3, 4, 5]:
-            data_size = 66  # 33 bytes (1 byte for the type + 32 bytes of data)
-            offset -= 2
-        # Finally, if another value is found, it represents the length of the following data, which is uncompressed.
-        else:
-            data_size = (out_type - NSPECIALSCRIPTS) * 2  # If the data is not compacted, the out_type corresponds
-            # to the data size adding the number os special scripts (nSpecialScripts).
-
-        # And finally the address (the hash160 of the public key actually)
-        data, offset = utxo[offset:offset+data_size], offset + data_size
+        compressed_amount, offset = b128_decode_bytes(utxo, offset)
+        amount = txout_decompress(compressed_amount)
+        out_type, offset = b128_decode_bytes(utxo, offset)
+        data_size = _script_size(out_type)
+        if out_type in (2, 3, 4, 5):
+            offset -= 1
+        data = utxo[offset:offset + data_size]
+        if len(data) != data_size:
+            raise ValueError('truncated UTXO script (out_type %d)' % out_type)
+        offset += data_size
         outs.append({'index': i, 'amount': amount, 'out_type': out_type, 'data': data})
 
-    # Once all the outs are processed, the block height is parsed
-    height, offset = parse_b128(utxo, offset)
-    height = b128_decode(height)
-    # And the length of the serialized utxo is compared with the offset to ensure that no data remains unchecked.
-    assert len(utxo) == offset
-
+    height, offset = b128_decode_bytes(utxo, offset)
+    if offset != len(utxo):
+        raise ValueError('trailing bytes in serialized UTXO')
     return {'version': version, 'coinbase': coinbase, 'outs': outs, 'height': height}
 
 
-def parse_ldb(fin_name, version=0.15, types=(0, 1), block_dates=None):
+def parse_ldb(fin_name, version=0.15, types=(0, 1), block_dates=None, network='main'):
+    """Yield one row per unspent output from a chainstate LevelDB.
+
+    Rows are (height, date, address, txid, value_satoshi, script_type).  types
+    may contain legacy out_type codes (ints) and/or witness labels (strings).
+    """
+    if network not in NETWORKS:
+        raise ValueError('unknown network %r' % network)
+    params = NETWORKS[network]
     counter = 0
+    not_decoded = [0, 0]
     if 0.08 <= version < 0.15:
         prefix = b'c'
     elif version < 0.08:
-        raise Exception("The utxo decoder only works for version 0.08 onwards.")
+        raise ValueError('The UTXO decoder only works for version 0.08 onwards.')
     else:
         prefix = b'C'
 
-    # Open the LevelDB
-    db = plyvel.DB(fin_name, compression=None)  # Change with path to chainstate
+    # plyvel creates LOCK/LOG even with create_if_missing=False, so check for a
+    # real LevelDB rather than accidentally creating an empty one.
+    if not os.path.isdir(fin_name) or not os.path.exists(os.path.join(fin_name, 'CURRENT')):
+        raise ValueError('not a chainstate LevelDB: %s' % fin_name)
 
-    # Load obfuscation key (if it exists)
-    o_key = db.get(unhexlify("0e00") + b"obfuscate_key")
+    with closing(plyvel.DB(fin_name, compression=None, create_if_missing=False)) as db:
+        key_record = db.get(unhexlify('0e00') + b'obfuscate_key')
+        o_key = key_record[1:] if key_record else b''  # first byte is the key length
 
-    # If the key exists, the leading byte indicates the length of the key (8 byte by default). If there is no key,
-    # 8-byte zeros are used (since the key will be XORed with the given values).
-    if o_key is not None:
-        o_key = hexlify(o_key)[2:]
+        for key, o_value in db.iterator(prefix=prefix):
+            value = deobfuscate_bytes(o_key, o_value)
+            decoded = decode_utxo_bytes(value, key, version)
+            txid = decoded['tx_id'][::-1].hex()
+            height = decoded['height']
+            date = block_dates.get(height, '') if block_dates else ''
 
-    # For every UTXO (identified with a leading 'c'), the key (tx_id) and the value (encoded utxo) is displayed.
-    # UTXOs are obfuscated using the obfuscation key (o_key), in order to get them non-obfuscated, a XOR between the
-    # value and the key (concatenated until the length of the value is reached) if performed).
-    not_decoded = [0, 0]
-    for key, o_value in db.iterator(prefix=prefix):
-        key = hexlify(key)
-        if o_key is not None:
-            value = deobfuscate_value(o_key, hexlify(o_value))
-        else:
-            value = hexlify(o_value)
+            for out in decoded['outs']:
+                counter += 1
+                if counter % PROGRESS_INTERVAL == 0:
+                    progress('parsed transactions: %d' % counter)
 
-        # If the decode flag is passed, we also decode the utxo before storing it. This is really useful when running
-        # a full analysis since will avoid decoding the whole utxo set twice (once for the utxo and once for the tx
-        # based analysis)
-        if version < 0.15:
-            value = decode_utxo_v08_v014(value)
-        else:
-            value = decode_utxo(value, key, version)
-
-        # The outpoint key holds the tx id in little endian; display it the
-        # usual (big endian) way.
-        txid = change_endianness(key[2:66])
-        height = value['height']
-        date = block_dates.get(height, '') if block_dates else ''
-
-        def row(address, amount, script_type):
-            return height, date, address, txid, amount, script_type
-
-        for out in value['outs']:
-            # 0 --> P2PKH
-            # 1 --> P2SH
-            # 2 - 3 --> P2PK(Compressed keys)
-            # 4 - 5 --> P2PK(Uncompressed keys)
-
-            if counter % 100 == 0:
-                sys.stdout.write('\r parsed transactions: %d' % counter)
-                sys.stdout.flush()
-            counter += 1
-
-            if out['out_type'] == 0:
-                if out['out_type'] not in types:
-                    continue
-                add = hash_160_to_btc_address(out['data'], 0)
-                yield row(add, out['amount'], 'p2pkh')
-            elif out['out_type'] == 1:
-                if out['out_type'] not in types:
-                    continue
-                add = hash_160_to_btc_address(out['data'], 5)
-                yield row(add, out['amount'], 'p2sh')
-            elif out['out_type'] in (2, 3, 4, 5):
-                if out['out_type'] not in types:
-                    continue
-                add = pubkey_to_btc_address(out['data'])
-                yield row(add, out['amount'], 'p2pk')
-            else:
-                # Non-special scripts: these are the witness programs
-                # (P2WPKH, P2WSH, P2TR and other witness versions).
-                label, add = witness_script_to_address(out['data'])
-                if label is not None and (label in types or
-                                          (label.startswith('witness_v') and 'other_witness' in types)):
-                    yield row(add, out['amount'], label)
+                out_type = out['out_type']
+                amount = out['amount']
+                if out_type == 0:
+                    if out_type not in types:
+                        continue
+                    add = hash_160_to_btc_address(out['data'], params['p2pkh'])
+                    yield height, date, add, txid, amount, 'p2pkh'
+                elif out_type == 1:
+                    if out_type not in types:
+                        continue
+                    add = hash_160_to_btc_address(out['data'], params['p2sh'])
+                    yield height, date, add, txid, amount, 'p2sh'
+                elif out_type in (2, 3, 4, 5):
+                    if out_type not in types:
+                        continue
+                    add = pubkey_to_btc_address(out['data'], params['p2pkh'])
+                    yield height, date, add, txid, amount, 'p2pk'
                 else:
-                    not_decoded[0] += 1
-                    not_decoded[1] += out['amount']
+                    # Non-special scripts are witness programs (P2WPKH, P2WSH,
+                    # P2TR and other witness versions).
+                    label, add = _witness_address_from_raw(out['data'], params['hrp'])
+                    if label is not None and (label in types or
+                                              (label.startswith('witness_v') and 'other_witness' in types)):
+                        yield height, date, add, txid, amount, label
+                    else:
+                        not_decoded[0] += 1
+                        not_decoded[1] += amount
 
-    print('\nunable to decode %d transactions' % not_decoded[0])
-    print('totaling %d satoshi' % not_decoded[1])
-
-    db.close()
+        print('\nunable to decode %d transactions' % not_decoded[0], file=sys.stderr)
+        print('totaling %d satoshi' % not_decoded[1], file=sys.stderr)
 
 
 def deobfuscate_value(obfuscation_key, value):
@@ -407,25 +395,8 @@ def deobfuscate_value(obfuscation_key, value):
     :rtype: str.
     """
 
-    l_value = len(value)
-    l_obf = len(obfuscation_key)
-
-    # Get the extended obfuscation key by concatenating the obfuscation key with itself until it is as large as the
-    # value to be de-obfuscated.
-    if l_obf < l_value:
-        extended_key = (obfuscation_key * ((l_value // l_obf) + 1))[:l_value]
-    else:
-        extended_key = obfuscation_key[:l_value]
-
-    r = format(int(value, 16) ^ int(extended_key, 16), 'x')
-
-    # Leading zero nibbles are dropped by format(); restore the original width.
-    # zfill is a no-op when nothing was dropped.
-    r = r.zfill(l_value)
-
-    assert len(value) == len(r)
-
-    return r
+    return deobfuscate_bytes(_hex_to_bytes(obfuscation_key),
+                             _hex_to_bytes(value)).hex()
 
 
 def change_endianness(x):
@@ -454,6 +425,8 @@ def b128_decode_bytes(data, offset=0):
     """
     n = 0
     while True:
+        if offset >= len(data):
+            raise ValueError('truncated base-128 varint')
         d = data[offset]
         offset += 1
         n = (n << 7) | (d & 0x7F)
@@ -469,7 +442,7 @@ def deobfuscate_bytes(obfuscation_key, value):
     if not obfuscation_key:
         return value
     extended = (obfuscation_key * (len(value) // len(obfuscation_key) + 1))[:len(value)]
-    return bytes(a ^ b for a, b in zip(value, extended))
+    return (int.from_bytes(value, 'big') ^ int.from_bytes(extended, 'big')).to_bytes(len(value), 'big')
 
 
 def load_block_dates(blocks_index=None, chainstate=None):
@@ -487,88 +460,93 @@ def load_block_dates(blocks_index=None, chainstate=None):
         # chainstate lives at <datadir>/chainstate; the index is its sibling.
         blocks_index = os.path.join(
             os.path.dirname(os.path.abspath(chainstate)), 'blocks', 'index')
-    if not os.path.isdir(blocks_index):
+    if (not os.path.isdir(blocks_index) or
+            not os.path.exists(os.path.join(blocks_index, 'CURRENT'))):
         return {}
 
-    db = plyvel.DB(blocks_index, compression=None)
-    # The obfuscation key is stored as a serialized string: length byte + key.
-    o_key = db.get(unhexlify("0e00") + b"obfuscate_key")
-    if o_key is not None:
-        o_key = o_key[1:]
-
-    def scan(skip_version):
-        dates = {}
-        for _key, o_value in db.iterator(prefix=b'b'):
-            value = deobfuscate_bytes(o_key, o_value)
-            if len(value) < 80:
-                continue
-            try:
-                if skip_version:
-                    _stream_version, offset = b128_decode_bytes(value, 0)
-                    height, _ = b128_decode_bytes(value, offset)
-                else:
-                    height, _ = b128_decode_bytes(value, 0)
-                ntime = int.from_bytes(value[-12:-8], 'little')
-            except (IndexError, ValueError):
-                continue
-            # 1231006505 is the genesis block timestamp; ignore junk records.
-            if ntime < 1231006505 or height > 2000000:
-                continue
-            dates[height] = datetime.fromtimestamp(ntime, timezone.utc).strftime('%Y-%m-%d')
-        return dates
-
-    # Older chainstates may not include the stream-version varint. Genesis is
-    # always at height 0, so its presence tells us which layout we are reading.
     try:
+        db = plyvel.DB(blocks_index, compression=None, create_if_missing=False)
+    except plyvel.Error as exc:
+        print('could not open block index %s: %s' % (blocks_index, exc), file=sys.stderr)
+        return {}
+
+    with closing(db):
+        # The obfuscation key is stored as a serialized string: length byte + key.
+        o_key = db.get(unhexlify('0e00') + b'obfuscate_key')
+        if o_key is not None:
+            o_key = o_key[1:]
+
+        def scan(skip_version):
+            dates = {}
+            for _key, o_value in db.iterator(prefix=b'b'):
+                value = deobfuscate_bytes(o_key, o_value)
+                if len(value) < 80:
+                    continue
+                try:
+                    if skip_version:
+                        _stream_version, offset = b128_decode_bytes(value, 0)
+                        height, _ = b128_decode_bytes(value, offset)
+                    else:
+                        height, _ = b128_decode_bytes(value, 0)
+                    ntime = int.from_bytes(value[-12:-8], 'little')
+                except (IndexError, ValueError):
+                    continue
+                # 1231006505 is the genesis block timestamp; ignore junk records.
+                if ntime < 1231006505:
+                    continue
+                dates[height] = datetime.fromtimestamp(ntime, timezone.utc).strftime('%Y-%m-%d')
+            return dates
+
+        # Older chainstates may not include the stream-version varint. Genesis
+        # is always at height 0, so its presence tells us which layout we read.
         dates = scan(True)
         if 0 not in dates:
             dates = scan(False)
-    finally:
-        db.close()
     return dates
 
 
-def pubkey_to_btc_address(pubkey):
+def pubkey_to_btc_address(pubkey, v=0):
     """Turn a compacted P2PK public key from the chainstate into an address.
 
-    ``pubkey`` is the 33-byte value stored in the UTXO: one leading byte (0x02,
-    0x03, 0x04 or 0x05) plus the 32-byte x coordinate. Types 4/5 are the
-    compressed representation of an uncompressed key, so the full 65-byte key
-    has to be recovered before hashing. Accepts a hex str or bytes holding hex.
+    The chainstate stores 33 bytes: a leading byte (0x02-0x05) plus the 32-byte
+    x coordinate. Types 4/5 are the compressed form of an uncompressed key, so
+    the full 65-byte key has to be recovered before hashing. Accepts raw bytes
+    or a hex str / bytes holding hex digits.
     """
-    if isinstance(pubkey, (bytes, bytearray)):
-        pubkey = bytes(pubkey).decode('ascii')
-    prefix = int(pubkey[:2], 16)
-    x = pubkey[2:66]
-    if prefix in (2, 3):
-        full_pubkey = pubkey[:66]
-    elif prefix in (4, 5):
-        p = 2 ** 256 - 2 ** 32 - 977
-        xi = int(x, 16)
-        alpha = (pow(xi, 3, p) + 7) % p
-        beta = pow(alpha, (p + 1) // 4, p)
-        if (beta * beta) % p != alpha:
-            raise ValueError('invalid public key: %s' % pubkey)
-        if beta % 2 != (prefix - 4):
-            beta = p - beta
-        full_pubkey = '04' + x + format(beta, '064x')
+    raw = _coerce_hex_or_raw(pubkey, (33, 65))
+    if len(raw) == 65:
+        full_pubkey = raw
     else:
-        raise ValueError('unknown public key type: %s' % pubkey)
+        prefix, x = raw[0], raw[1:]
+        if prefix in (2, 3):
+            full_pubkey = raw
+        elif prefix in (4, 5):
+            p = 2 ** 256 - 2 ** 32 - 977
+            xi = int.from_bytes(x, 'big')
+            alpha = (pow(xi, 3, p) + 7) % p
+            beta = pow(alpha, (p + 1) // 4, p)
+            if (beta * beta) % p != alpha:
+                raise ValueError('invalid public key: %s' % raw.hex())
+            if beta % 2 != prefix - 4:
+                beta = p - beta
+            full_pubkey = b'\x04' + x + beta.to_bytes(32, 'big')
+        else:
+            raise ValueError('unknown public key type: %s' % raw.hex())
 
-    h160 = new('ripemd160', sha256(unhexlify(full_pubkey)).digest()).digest()
-    return hash_160_to_btc_address(h160, 0)
+    h160 = new('ripemd160', sha256(full_pubkey).digest()).digest()
+    return hash_160_to_btc_address(h160, v)
 
 
 def witness_script_to_address(script, hrp='bc'):
-    """Classify a witness scriptPubKey and return (type_label, address).
+    """Classify a witness scriptPubKey given as hex and return (label, address).
 
-    ``script`` is the raw script stored in the chainstate for out types >= 6,
-    as a hex str or as bytes holding hex digits. Returns (None, None) when the
-    script is not a standard witness program.
+    Returns (None, None) when the script is not a standard witness program.
     """
-    if isinstance(script, (bytes, bytearray)):
-        script = bytes(script).decode('ascii')
-    raw = unhexlify(script)
+    return _witness_address_from_raw(_hex_to_bytes(script), hrp)
+
+
+def _witness_address_from_raw(raw, hrp='bc'):
+    """Bytes-first counterpart of witness_script_to_address()."""
     if len(raw) < 4:
         return None, None
 
@@ -598,40 +576,15 @@ def witness_script_to_address(script, hrp='bc'):
 
 
 def hash_160_to_btc_address(h160, v):
-    """ Calculates the Bitcoin address of a given RIPEMD-160 hash from an elliptic curve public key.
+    """Calculate the Base58Check address for a 20-byte hash160.
 
-    :param h160: RIPEMD-160 hash.
-    :type h160: bytes
-    :param v: version (prefix) used to calculate the Bitcoin address.
-
-     Possible values:
-
-        - 0 for main network (PUBKEY_HASH).
-        - 111 For testnet (TESTNET_PUBKEY_HASH).
-    :type v: int
-    :return: The corresponding Bitcoin address.
-    :rtype: hex str
+    ``h160`` may be raw bytes or a hex str; ``v`` is the network version byte
+    (0/111 for P2PKH on mainnet/testnet, 5/196 for P2SH).
     """
+    raw = _coerce_hex_or_raw(h160, (20,))
+    if len(raw) != 20:
+        raise ValueError('hash160 must be 20 bytes, got %d' % len(raw))
 
-    # If h160 is passed as a hex str (either str or bytes holding hex digits),
-    # convert it into raw bytes first.
-    if isinstance(h160, (bytes, bytearray)):
-        try:
-            h160_hex = bytes(h160).decode('ascii')
-        except UnicodeDecodeError:
-            h160_hex = None
-    else:
-        h160_hex = h160
-    if h160_hex is not None and match('^[0-9a-fA-F]*$', h160_hex):
-        h160 = unhexlify(h160_hex)
-
-    # Add the network version leading the previously calculated RIPEMD-160 hash.
-    vh160 = bytes([v]) + h160
-    # Double sha256.
+    vh160 = bytes([v]) + raw
     h = sha256(sha256(vh160).digest()).digest()
-    # Add the two first bytes of the result as a checksum tailing the RIPEMD-160 hash.
-    addr = vh160 + h[0:4]
-    # Obtain the Bitcoin address by Base58 encoding the result
-    addr = b58encode(addr)
-
-    return addr.decode('ascii')
+    return b58encode(vh160 + h[:4]).decode('ascii')

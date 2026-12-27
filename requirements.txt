@@ -1,4 +1,4 @@
-hashlib
-plyvel
-base58
-sqlite3
+# `hashlib` and `sqlite3` are part of the standard library and must not be
+# installed from PyPI. For a locked environment prefer `uv sync`.
+base58>=2.1.1
+plyvel>=1.5.1

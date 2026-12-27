@@ -1,9 +1,10 @@
 import os
 import sys
+import csv
 import tempfile
 import argparse
 import sqlite3
-from utils import parse_ldb, load_block_dates
+from utils import parse_ldb, load_block_dates, progress, NETWORKS
 
 
 def str2bool(value):
@@ -113,13 +114,19 @@ def input_args():
         help='path to bitcoin core blocks/index LevelDB, used to convert block '
              'heights to dates (default: <datadir>/blocks/index next to chainstate)'
     )
+    parser.add_argument(
+        '--network',
+        choices=sorted(NETWORKS),
+        default='main',
+        help='network the chainstate belongs to, selects address prefixes (default: main)'
+    )
     a = parser.parse_args()
 
     if a.sort not in {None, 'ASC', 'DESC'}:
-        raise AssertionError('--sort can be only "ASC" or "DESC"')
+        parser.error('--sort can be only "ASC" or "DESC"')
 
     if a.keep_sqlite and not a.lowmem:
-        raise AssertionError('--keep_sqlite requires --lowmem')
+        parser.error('--keep_sqlite requires --lowmem')
     return a
 
 
@@ -150,7 +157,8 @@ def iter_utxos(in_args, block_dates):
             fin_name=in_args.chainstate,
             version=in_args.bitcoin_version,
             types=get_types(in_args),
-            block_dates=block_dates):
+            block_dates=block_dates,
+            network=in_args.network):
         if row[4] == 0:
             continue
         yield row
@@ -176,84 +184,78 @@ def low_mem(in_args, block_dates):
         fd, dbfile = tempfile.mkstemp()
         os.close(fd)
 
-    with sqlite3.connect(dbfile) as conn:
-        curr = conn.cursor()
+    try:
+        with sqlite3.connect(dbfile) as conn:
+            curr = conn.cursor()
 
-        curr.execute('DROP TABLE IF EXISTS balance')
+            curr.execute('DROP TABLE IF EXISTS balance')
 
-        curr.execute(
-            """
-            CREATE TABLE balance (
-                    height BIGINT NOT NULL,
-                    date TEXT NOT NULL,
-                    address TEXT NOT NULL,
-                    txid TEXT NOT NULL,
-                    amount BIGINT NOT NULL,
-                    script_type TEXT NOT NULL
+            curr.execute(
+                """
+                CREATE TABLE balance (
+                        height BIGINT NOT NULL,
+                        date TEXT NOT NULL,
+                        address TEXT NOT NULL,
+                        txid TEXT NOT NULL,
+                        amount BIGINT NOT NULL,
+                        script_type TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
 
-        curr.execute('BEGIN TRANSACTION')
+            curr.execute('BEGIN TRANSACTION')
 
-        curr.executemany(
-            'INSERT INTO balance (height, date, address, txid, amount, script_type) '
-            'VALUES (?, ?, ?, ?, ?, ?)',
-            iter_utxos(in_args, block_dates)
-        )
+            curr.executemany(
+                'INSERT INTO balance (height, date, address, txid, amount, script_type) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                iter_utxos(in_args, block_dates)
+            )
 
-        if in_args.sort is None:
-            exp = 'SELECT * FROM balance'
-        elif in_args.sort == 'ASC':
-            exp = 'SELECT * FROM balance ORDER BY amount ASC'
-        elif in_args.sort == 'DESC':
-            exp = 'SELECT * FROM balance ORDER BY amount DESC'
-        else:
-            raise Exception
+            if in_args.sort is None:
+                exp = 'SELECT * FROM balance'
+            elif in_args.sort == 'ASC':
+                exp = 'SELECT * FROM balance ORDER BY amount ASC'
+            elif in_args.sort == 'DESC':
+                exp = 'SELECT * FROM balance ORDER BY amount DESC'
+            else:
+                raise ValueError('invalid sort order: %s' % in_args.sort)
 
-        for row in curr.execute(exp):
-            yield row
+            for row in curr.execute(exp):
+                yield row
 
-        conn.commit()
-        curr.close()
-
-    if not in_args.keep_sqlite:
-        os.remove(dbfile)
+            conn.commit()
+            curr.close()
+    finally:
+        if not in_args.keep_sqlite and os.path.exists(dbfile):
+            os.remove(dbfile)
 
 
 if __name__ == '__main__':
 
     args = input_args()
 
-    print('reading block index for block dates')
+    print('reading block index for block dates', file=sys.stderr)
     block_dates = load_block_dates(args.blocks_index, args.chainstate)
-    print('found dates for %d blocks' % len(block_dates))
+    print('found dates for %d blocks' % len(block_dates), file=sys.stderr)
 
-    print('reading chainstate database')
+    print('reading chainstate database', file=sys.stderr)
     if args.lowmem:
         add_iter = low_mem(args, block_dates)
     elif args.sort:
         # Sorting needs all rows before the first one can be written.
-        print('buffering all rows in memory for --sort')
+        print('buffering all rows in memory for --sort', file=sys.stderr)
         add_iter = in_mem(args, block_dates)
     else:
         # Default: stream straight to disk, no big in-memory buffer.
         add_iter = iter_utxos(args, block_dates)
 
-    if args.out:
-        with open(args.out, 'w') as f:
-            f.write('height,date,address,txid,value_satoshi,type\n')
-            written = 0
-            buffer = []
-            for row in add_iter:
-                buffer.append(','.join(str(field) for field in row))
-                written += 1
-                if len(buffer) == 1000:
-                    f.write('\n'.join(buffer) + '\n')
-                    buffer = []
-                if written % 1000000 == 0:
-                    sys.stdout.write('\r written rows: %d' % written)
-                    sys.stdout.flush()
-            if buffer:
-                f.write('\n'.join(buffer) + '\n')
-        print('\nwritten %d rows to %s' % (written, args.out))
+    written = 0
+    with open(args.out, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f, lineterminator='\n')
+        writer.writerow(('height', 'date', 'address', 'txid', 'value_satoshi', 'type'))
+        for row in add_iter:
+            writer.writerow(row)
+            written += 1
+            if written % 1_000_000 == 0:
+                progress('written rows: %d' % written)
+    print('\nwritten %d rows to %s' % (written, args.out), file=sys.stderr)

@@ -1,39 +1,55 @@
 import base58
 import binascii
 import argparse
+import csv
+import sys
 import bech32
+
+HRPS = ('bc', 'tb', 'bcrt')
 
 
 def tocondensed(add_or_pk):
     return base58.b58decode(add_or_pk)[1:-4]
 
 
+def address_hash(address):
+    """Return the hash160 (base58) or witness program (bech32) as a hex str."""
+    low = address.lower()
+    for hrp in HRPS:
+        if low.startswith(hrp + '1'):
+            _, program = bech32.decode(hrp, low)
+            if program is None:
+                raise ValueError('invalid bech32 address: %s' % address)
+            return binascii.hexlify(bytes(program)).decode()
+    return binascii.hexlify(tocondensed(address)).decode()
+
+
 def process(csvfile):
-    with open(csvfile, 'r') as f:
-        header = f.readline().rstrip('\n')
-        columns = header.split(',')
+    with open(csvfile, 'r', newline='', encoding='utf-8') as f:
+        reader = csv.reader(f)
+        try:
+            header = next(reader)
+        except StopIteration:
+            return
         # Old files had the address in column 0; new files have it in column 2.
-        address_column = columns.index('address') if 'address' in columns else 0
-        print(header + ',ripemd')
+        address_column = header.index('address') if 'address' in header else 0
 
-        for row in f:
-            if row.strip() == '':
-                break
-            line = row.rstrip('\n')
-            address = line.split(',')[address_column]
-
-            if address[:3].lower() == 'bc1':
-                _, script_int = bech32.decode('bc', address.lower())
-                ripemd_encoded = binascii.hexlify(bytearray(script_int))
-            else:
-                ripemd_bin = tocondensed(address)
-                ripemd_encoded = binascii.hexlify(ripemd_bin)
-            print(line + ',' + ripemd_encoded.decode())
+        writer = csv.writer(sys.stdout, lineterminator='\n')
+        writer.writerow(header + ['ripemd'])
+        for lineno, row in enumerate(reader, start=2):
+            if not row:
+                continue
+            try:
+                hashed = address_hash(row[address_column])
+            except (ValueError, binascii.Error, IndexError) as exc:
+                print('skipping line %d: %s' % (lineno, exc), file=sys.stderr)
+                continue
+            writer.writerow(row + [hashed])
 
 
 def input_args():
-    parser = argparse.ArgumentParser(description='Read csv file with btc address as first column'\
-                                     ' encodes it to ripemd160 binascii representation and writes to stdout'
+    parser = argparse.ArgumentParser(description='Read csv file with btc address as first column'
+                                                 ' encodes it to ripemd160 binascii representation and writes to stdout'
                                      )
     parser.add_argument(
         'csvin',
