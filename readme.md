@@ -141,3 +141,19 @@ python convert2ripemd160.py ./addresses_with_balance.csv
 The UTXO parsing builds on the
 [bitcoin_tools](https://github.com/sr-gi/bitcoin_tools/) library. Support that project
 if it is useful to you; tips for this utility can be sent to `<BTC_ADDRESS>`.
+
+## Donations
+
+If you find this project useful, you can support its development with Bitcoin.
+
+```
+bc1q6jskxdgjevhs407gw0th2k3tkzg092hsymu72d
+```
+
+Scan or tap:
+
+![Bitcoin donation QR code](bc1q6jskxdgjevhs407gw0th2k3tkzg092hsymu72d.png)
+
+## Disclaimer
+
+Educational software, provided as-is with no warranties. Use at your own risk.
